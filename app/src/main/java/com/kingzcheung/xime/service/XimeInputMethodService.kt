@@ -25,7 +25,7 @@ import android.view.inputmethod.InputConnection
 import com.kingzcheung.xime.data.KaomojiData
 import android.view.inputmethod.InputContentInfo
 import android.widget.FrameLayout
-import android.widget.Toast
+import com.kingzcheung.xime.XimeApplication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -278,7 +278,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     override val savedStateRegistry: SavedStateRegistry
         get() = savedStateRegistryController.savedStateRegistry
 
-    internal val rimeEngine = RimeEngine.getInstance()
+    internal val rimeEngine by lazy { RimeEngine.getInstance() }
     internal val inputReadiness = InputReadiness(android.os.SystemClock::uptimeMillis)
     private val inputDrops = InputDropLog(android.os.SystemClock::uptimeMillis, { FileLogger.w("InputDrop", it) })
     /** When the current editor connection started; only for [noteInputDropped]. */
@@ -1256,9 +1256,29 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         }
     }
 
+    private var fullKeyboardReady = false
+    private var directBootKeyboard: DirectBootKeyboard? = null
+
     override fun onCreate() {
         super.onCreate()
         ImeServiceLiveness.alive = true
+        startKeyboardIfUnlocked()
+    }
+
+    /** 只在创建服务和开始新输入时切换，避免把锁屏中的输入交给普通键盘。 */
+    private fun startKeyboardIfUnlocked() {
+        if (fullKeyboardReady || !(application as XimeApplication).ensureUserUnlocked()) return
+        fullKeyboardReady = true
+        initializeKeyboard()
+        // 解锁后系统可能复用服务和它已经创建的输入视图。
+        if (directBootKeyboard != null) {
+            directBootKeyboard = null
+            window.window?.let { onConfigureWindow(it, false, false) }
+            setInputView(onCreateInputView())
+        }
+    }
+
+    private fun initializeKeyboard() {
         if (BuildConfig.DEV_TOOLS) EnterProbe.service = java.lang.ref.WeakReference(this)
         com.kingzcheung.xime.stats.TypingStats.init(this)
         com.kingzcheung.xime.ui.keyboard.HandwritingGlassRegion.reporter = handwritingGlassRegionReporter
@@ -1270,15 +1290,6 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         serviceScope.launch(Dispatchers.IO) {
             delay(5_000)
             runCatching { FileLogger.w("InputInventory", InputInventory.describe(this@XimeInputMethodService)) }
-        }
-        // 安装包不是作者签名的就提示一次（每个进程一次）；读签名放后台，不拖慢键盘启动。
-        serviceScope.launch {
-            val integrity = withContext(Dispatchers.IO) {
-                com.kingzcheung.xime.security.InstallIntegrity.check(this@XimeInputMethodService)
-            }
-            if (integrity == com.kingzcheung.xime.security.InstallIntegrity.Result.FOREIGN) {
-                Toast.makeText(this@XimeInputMethodService, "CyIME 不是官方安装包，可能被人改过，请从官方下载页重装", Toast.LENGTH_LONG).show()
-            }
         }
         // 允许 IME 窗口绘制到摄像头挖孔/刘海区域（横屏时背景覆盖全屏）
         window.window?.attributes?.layoutInDisplayCutoutMode =
@@ -2056,6 +2067,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     override fun onViewClicked(focusChanged: Boolean) {
         @Suppress("DEPRECATION")
         super.onViewClicked(focusChanged)
+        if (!fullKeyboardReady) return
         setLiveBarFocus(false)
     }
 
@@ -2293,6 +2305,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onCreateInputView(): View {
+        if (!fullKeyboardReady) return DirectBootKeyboard(this).also { directBootKeyboard = it }
         keyboardContainer = VoiceKeyboardContainer(
             context = this,
             acceptTouchDown = { downTime ->
@@ -3248,11 +3261,13 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
+        if (!fullKeyboardReady) return super.onConfigureWindow(win, isFullscreen, isCandidatesOnly)
         win.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     override fun setInputView(view: View) {
         super.setInputView(view)
+        if (!fullKeyboardReady) return
         try {
             window.window?.decorView
                 ?.findViewById<FrameLayout>(android.R.id.inputArea)
@@ -3672,6 +3687,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!fullKeyboardReady) return super.onKeyDown(keyCode, event)
         noteTypedHardwareKeyboard(keyCode, event)
         syncPhysicalShift(keyCode, event, down = true)
         if (settingsPreviewEditor) {
@@ -3870,6 +3886,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!fullKeyboardReady) return super.onKeyUp(keyCode, event)
         syncPhysicalShift(keyCode, event, down = false)
         if (settingsPreviewEditor) {
             if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -4064,6 +4081,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private var lastStartWantedNumberPanel: Boolean? = null
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        startKeyboardIfUnlocked()
+        if (!fullKeyboardReady) return super.onStartInput(attribute, restarting)
         endGlidePreview()
         super.onStartInput(attribute, restarting)
         digitSeparatorGuess.reset()
@@ -4285,6 +4304,10 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        if (!fullKeyboardReady) {
+            directBootKeyboard?.startInput(info)
+            return
+        }
         // #404「打开键盘时退出英文」：每次弹出都查（收起再打开、回到应用时系统不一定再调 onStartInput）。
         EditorInputPreparation(this).leaveEnglishOnShow(restarting)
         // 收起后很快又弹出（游戏里一句一句发）：手写模型不卸载；已经卸载了而手写板开着，就趁弹出先在后台加载，
@@ -4384,6 +4407,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
      */
     override fun getCurrentInputConnection(): InputConnection? {
         val base = super.getCurrentInputConnection() ?: return null
+        if (!fullKeyboardReady) return base
         if (base is TrackedInputConnection) return if (TrackedInputConnection.wantsRaw) base.base else base
         if (TrackedInputConnection.wantsRaw) return base
         synchronized(trackedConnectionLock) {
@@ -4418,6 +4442,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
         candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (!fullKeyboardReady) return
         // 先对上回执，下面再问光标前文字时才知道记住的那份还算不算数。
         (currentInputConnection as? TrackedInputConnection)?.memory
             ?.selectionReported(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
@@ -4494,6 +4519,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onUpdateCursorAnchorInfo(info: CursorAnchorInfo) {
+        if (!fullKeyboardReady) return super.onUpdateCursorAnchorInfo(info)
         if (cursorLinePending) {
             cursorLinePending = false
             val ic = currentInputConnection
@@ -4535,10 +4561,11 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onEvaluateInputViewShown(): Boolean {
-        return !hardwareGamePassthrough
+        return !fullKeyboardReady || !hardwareGamePassthrough
     }
 
     override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean {
+        if (!fullKeyboardReady) return true
         if (hardwareGamePassthrough && flags and android.view.inputmethod.InputMethod.SHOW_EXPLICIT != 0) {
             gameShowExplicit = true
             debugLog("Game passthrough: explicit show request package=${currentInputEditorInfo?.packageName}")
@@ -4565,6 +4592,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        if (!fullKeyboardReady) return super.onConfigurationChanged(newConfig)
         currentResolvedKeyboardSize = null
         clearHardwareSurfaceBounds()
         softEditorBoundsOnScreen = null
@@ -4819,6 +4847,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         EnterKeyAction.label(editorInfo.imeOptions, appSend = SettingsPreferences.isEnterSendsEnabled(this))
 
     override fun onFinishInput() {
+        if (!fullKeyboardReady) return super.onFinishInput()
         gameShowExplicit = false
         suspendCompositionForScreenOff()
         endGlidePreview()
@@ -4865,12 +4894,14 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (!fullKeyboardReady) return
         // 内存回收会让词库与语法文件的缓存页失效，之后的按键变慢；记下级别供对照。
         FileLogger.w("InputMemory", "trim level=$level")
         DictionaryPrefetch.onTrimMemory(level)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        if (!fullKeyboardReady) return super.onFinishInputView(finishingInput)
         gameShowExplicit = false
         suspendCompositionForScreenOff()
         KeyboardPanelLaunch.previewVisible = false
@@ -4913,6 +4944,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
 
     override fun onWindowHidden() {
         super.onWindowHidden()
+        if (!fullKeyboardReady) return
         resizeInsetsFreeze.forget()
         gameShowExplicit = false
         com.kingzcheung.xime.runtime.adaptation.CpuBenchmarkRunner.keyboardShown = false
@@ -4966,6 +4998,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
 
     override fun onWindowShown() {
         super.onWindowShown()
+        if (!fullKeyboardReady) return
         // 键盘重新弹出：上次收起时没收到的 Shift 抬起不再算按住（否则候选一直中英对调，空格上屏英文）。
         com.kingzcheung.xime.gloss.CandidateGlossary.physicalShiftHeld.value = false
         // 键盘一出来 CPU 测速就停（设置页里测到一半也停），不和打字抢 CPU。
@@ -5544,6 +5577,12 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
 
     override fun onDestroy() {
         ImeServiceLiveness.alive = false
+        if (!fullKeyboardReady) {
+            serviceScope.cancel()
+            keyProcessingDispatcher.close()
+            super.onDestroy()
+            return
+        }
         if (EnterProbe.service?.get() === this) EnterProbe.service = null
         if (com.kingzcheung.xime.ui.keyboard.ImeHighRefresh.apply === highRefreshVote) {
             setHighRefresh(false)
@@ -5882,7 +5921,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     
 
     override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
-        if (!AndroidPlatform.inlineSuggestions) return null
+        if (!fullKeyboardReady || !AndroidPlatform.inlineSuggestions) return null
         if (inlineSuggestionManager == null) return null
         updateInlineSuggestionTheme()
         val result = inlineSuggestionManager.onCreateInlineSuggestionsRequest(uiExtras)
@@ -5890,7 +5929,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     }
 
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
-        if (!AndroidPlatform.inlineSuggestions) return false
+        if (!fullKeyboardReady || !AndroidPlatform.inlineSuggestions) return false
         return inlineSuggestionManager?.onInlineSuggestionsResponse(response) ?: false
     }
 
@@ -5927,6 +5966,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private val resizeInsetsFreeze = ResizeInsetsFreeze()
 
     override fun onComputeInsets(outInsets: Insets) {
+        if (!fullKeyboardReady) return super.onComputeInsets(outInsets)
         computeImeInsets(outInsets)
         if (!uiState.value.showKeyboardResize)
             resizeInsetsFreeze.noteReported(outInsets.contentTopInsets, outInsets.visibleTopInsets)

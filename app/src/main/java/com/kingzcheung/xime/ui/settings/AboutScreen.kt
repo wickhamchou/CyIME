@@ -53,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.BuildConfig
+import com.kingzcheung.xime.security.InstallIntegrity
 import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.ui.theme.MaterialLevel
 import com.kingzcheung.xime.ui.theme.VisualStyles
@@ -167,6 +169,11 @@ fun AboutContent(
 ) {
     val uriHandler = LocalUriHandler.current
     val context = LocalContext.current
+    val integrity by produceState<InstallIntegrity.Result?>(null) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            InstallIntegrity.check(context.applicationContext)
+        }
+    }
     var verboseLoggingEnabled by remember {
         mutableStateOf(SettingsPreferences.isVerboseLoggingEnabled(context))
     }
@@ -237,6 +244,9 @@ fun AboutContent(
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (integrity == InstallIntegrity.Result.FOREIGN) {
+                            Text("非官方安装包", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        }
                         Spacer(modifier = Modifier.height(12.dp))
                         
                         Row(

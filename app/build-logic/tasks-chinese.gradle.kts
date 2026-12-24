@@ -174,6 +174,10 @@ val prepareChineseDictionaries by tasks.registering {
     inputs.file(finalParticles)
     val measureWords = file("data/sentence_measure_words.txt")
     inputs.file(measureWords)
+    val sentenceSchemas = listOf("pinyin_14jian", "double_pinyin_flypy_14jian", "cyime_zhuyin")
+        .map { file("src/main/assets/rime_chinese/$it.schema.yaml") }
+    val t9Schema = file("src/main/assets/rime_chinese/t9_pinyin.schema.yaml")
+    inputs.files(sentenceSchemas, t9Schema)
     outputs.dir(chineseRoot)
     doLast {
         val archive = File(rootProject.projectDir, ".gradle/chinese-data/$chineseRevision.zip")
@@ -917,14 +921,13 @@ val prepareChineseDictionaries by tasks.registering {
             "Upstream rime_ice translator list changed"
         }
         // The 14-key and 注音 schemas (assets/rime_chinese) repeat these sentence rules; keep them the same list.
-        for (schema in listOf("pinyin_14jian", "double_pinyin_flypy_14jian", "cyime_zhuyin")) check(file("src/main/assets/rime_chinese/$schema.schema.yaml").readText()
-            .contains("  sentence_position_final_only: [${particles.joinToString(", ")}]\n")) {
-            "$schema.schema.yaml sentence_position_final_only differs from app/data particle lists"
+        for (schema in sentenceSchemas) check(schema.readLines()
+            .contains("  sentence_position_final_only: [${particles.joinToString(", ")}]")) {
+            "${schema.name} sentence_position_final_only differs from app/data particle lists"
         }
         // The nine-key decoder's sentence-final particles (t9/final_particles) are the same list without measure words.
         val finalOnly = finalParticles.readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-        check(file("src/main/assets/rime_chinese/t9_pinyin.schema.yaml").readText()
-            .contains("  final_particles: [${finalOnly.joinToString(", ")}]\n")) {
+        check(t9Schema.readLines().contains("  final_particles: [${finalOnly.joinToString(", ")}]")) {
             "t9_pinyin.schema.yaml final_particles differs from ${finalParticles.name}"
         }
         val omissionId = "cyime_omission"

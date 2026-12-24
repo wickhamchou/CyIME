@@ -1,6 +1,11 @@
 package com.kingzcheung.xime
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.UserManager
 import android.util.Log
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -44,10 +49,36 @@ class XimeApplication : Application(), ImageLoaderFactory {
     }
     
     private val applicationScope = CoroutineScope(Dispatchers.IO)
+    private var initialized = false
+    private var unlockReceiver: BroadcastReceiver? = null
     
     override fun onCreate() {
         super.onCreate()
+        if (ensureUserUnlocked()) return
 
+        // 首次解锁前不能访问偏好、日志、词库和插件。进程可能一直活到解锁后。
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_USER_UNLOCKED) ensureUserUnlocked()
+            }
+        }
+        unlockReceiver = receiver
+        registerReceiver(receiver, IntentFilter(Intent.ACTION_USER_UNLOCKED))
+        ensureUserUnlocked() // 解锁可能恰好发生在首次检查和注册之间。
+    }
+
+    /** 主线程调用。系统可能先重新绑定输入法，再投递解锁广播。 */
+    internal fun ensureUserUnlocked(): Boolean {
+        if (initialized) return true
+        if (!getSystemService(UserManager::class.java).isUserUnlocked) return false
+        unlockReceiver?.let { unregisterReceiver(it) }
+        unlockReceiver = null
+        initialized = true
+        initializeAfterUnlock()
+        return true
+    }
+
+    private fun initializeAfterUnlock() {
         FileLogger.fileHeader = com.kingzcheung.xime.platform.AndroidPlatform.diagnosticHeader(
             "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         )
